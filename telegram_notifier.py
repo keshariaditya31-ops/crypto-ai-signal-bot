@@ -1,4 +1,4 @@
-﻿import os
+import os
 import requests
 
 
@@ -6,6 +6,7 @@ def send_telegram_message(text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
+        print("[telegram] missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -16,9 +17,12 @@ def send_telegram_message(text: str) -> bool:
     }
     try:
         resp = requests.post(url, json=payload, timeout=8)
-        resp.raise_for_status()
+        if not resp.ok:
+            print(f"[telegram] HTTP {resp.status_code}: {resp.text[:300]}")
+            return False
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[telegram] request failed: {exc}")
         return False
 
 
