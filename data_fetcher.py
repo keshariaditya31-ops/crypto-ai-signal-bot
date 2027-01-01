@@ -4,6 +4,9 @@ import pandas as pd
 
 BINANCE_BASE = "https://api.binance.com/api/v3/klines"
 BYBIT_BASE = "https://api.bybit.com/v5/market/kline"
+KRAKEN_BASE = "https://api.kraken.com/0/public/OHLC"
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-ai-signal-bot/1.0)"}
 
 INTERVAL_MAP_BYBIT = {
     "1m": "1",
@@ -13,12 +16,21 @@ INTERVAL_MAP_BYBIT = {
     "1h": "60",
 }
 
+INTERVAL_MAP_KRAKEN = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "1h": 60,
+}
+
 
 def fetch_klines_binance(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     params = {"symbol": symbol.upper(), "interval": interval, "limit": limit}
-    resp = requests.get(BINANCE_BASE, params=params, timeout=10)
+    resp = requests.get(BINANCE_BASE, params=params, headers=HEADERS, timeout=10)
     resp.raise_for_status()
     raw = resp.json()
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("Binance returned empty klines")
 
     df = pd.DataFrame(
         raw,
@@ -37,7 +49,7 @@ def fetch_klines_binance(symbol: str = "BTCUSDT", interval: str = "5m", limit: i
 def fetch_klines_bybit(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     bybit_interval = INTERVAL_MAP_BYBIT.get(interval, "5")
     params = {"category": "spot", "symbol": symbol.upper(), "interval": bybit_interval, "limit": limit}
-    resp = requests.get(BYBIT_BASE, params=params, timeout=10)
+    resp = requests.get(BYBIT_BASE, params=params, headers=HEADERS, timeout=10)
     resp.raise_for_status()
     payload = resp.json()
 
@@ -53,11 +65,50 @@ def fetch_klines_bybit(symbol: str = "BTCUSDT", interval: str = "5m", limit: int
     return df[["open_time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
+def fetch_klines_kraken(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
+    kraken_interval = INTERVAL_MAP_KRAKEN.get(interval, 5)
+    pair = "XBTUSD" if symbol.upper().startswith("BTC") else symbol.upper()
+    resp = requests.get(
+        KRAKEN_BASE,
+        params={"pair": pair, "interval": kraken_interval},
+        headers=HEADERS,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    result = resp.json().get("result", {})
+    rows = next((v for k, v in result.items() if k != "last"), None)
+    if not rows:
+        raise ValueError("Kraken returned empty klines")
+
+    df = pd.DataFrame(
+        rows[-limit:],
+        columns=["open_time", "open", "high", "low", "close", "vwap", "volume", "count"],
+    )
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df["open_time"] = pd.to_datetime(df["open_time"].astype(int), unit="s", utc=True)
+    return df[["open_time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+
+
 def fetch_klines(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
-    try:
-        return fetch_klines_binance(symbol, interval, limit)
-    except Exception:
-        return fetch_klines_bybit(symbol, interval, limit)
+    errors = []
+    for fn in (fetch_klines_binance, fetch_klines_bybit):
+        try:
+            df = fn(symbol, interval, limit)
+            if df is not None and not df.empty:
+                return df
+        except Exception as exc:
+            errors.append(f"{fn.__name__}: {exc}")
+
+    if interval in INTERVAL_MAP_KRAKEN:
+        try:
+            df = fetch_klines_kraken(symbol, interval, limit)
+            if df is not None and not df.empty:
+                return df
+        except Exception as exc:
+            errors.append(f"fetch_klines_kraken: {exc}")
+
+    raise RuntimeError(f"All kline sources failed for {symbol} {interval}: " + " | ".join(errors))
 
 
 def fetch_multi_tf(symbol: str = "BTCUSDT", timeframes=None, limit: int = 200) -> dict:
@@ -71,6 +122,9 @@ def fetch_multi_tf(symbol: str = "BTCUSDT", timeframes=None, limit: int = 200) -
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        raise ValueError("Cannot add indicators to empty DataFrame")
+
     df = df.copy()
     df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
     df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
@@ -87,5 +141,4 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, float("nan"))
     df["rsi14"] = 100 - (100 / (1 + rs))
-
-
+    return df

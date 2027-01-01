@@ -1,4 +1,4 @@
-﻿import pandas as pd
+﻿﻿import pandas as pd
 
 MAX_SL_PER_DAY = 2
 
