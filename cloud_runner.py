@@ -1,4 +1,4 @@
-<<<<<<< HEAD
+﻿<<<<<<< HEAD
 =======
 import json
 import os
@@ -181,4 +181,3 @@ def run_cycle() -> dict:
             "sl_hits": state.get("sl_hits_today", 0),
             "status": state.get("status", "ACTIVE"),
         }
->>>>>>> 0d3be15bb9f43f1a67ac142e9949d064fe830cc8
