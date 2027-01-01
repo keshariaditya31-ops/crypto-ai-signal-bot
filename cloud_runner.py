@@ -1,6 +1,4 @@
-﻿<<<<<<< HEAD
-=======
-import json
+﻿import json
 import os
 import threading
 import uuid
@@ -31,6 +29,7 @@ def _default_state() -> dict:
         "closed_trades": [],
         "last_summary_day": "",
         "last_run_utc": "",
+        "last_signal_key": "",
         "status": "ACTIVE",
     }
 
@@ -66,6 +65,7 @@ def _reset_day_if_needed(state: dict, today: str) -> None:
         state["tp_hits_today"] = 0
         state["sl_hits_today"] = 0
         state["closed_trades"] = []
+        state["last_signal_key"] = ""
         state["status"] = "ACTIVE"
 
 
@@ -107,6 +107,16 @@ def _settle_open_trades(state: dict, price: float) -> None:
         state["status"] = "PAUSED_SL_CAP"
 
 
+def _detect_source(ind_tf: dict) -> str:
+    sources = []
+    for tf, df in ind_tf.items():
+        if df is not None and hasattr(df, "attrs"):
+            src = df.attrs.get("source")
+            if src:
+                sources.append(f"{tf}:{src}")
+    return ",".join(sources) if sources else "unknown"
+
+
 def run_cycle() -> dict:
     run_id = str(uuid.uuid4())[:8]
     with _LOCK:
@@ -134,6 +144,7 @@ def run_cycle() -> dict:
 
         raw_tf = fetch_multi_tf(symbol=symbol, timeframes=tfs, limit=150)
         ind_tf = {tf: add_indicators(df) for tf, df in raw_tf.items()}
+        src = _detect_source(ind_tf)
 
         df_3m = ind_tf.get("3m")
         if df_3m is None or df_3m.empty:
@@ -143,11 +154,16 @@ def run_cycle() -> dict:
         _settle_open_trades(state, last_price)
 
         sl_hits = int(state.get("sl_hits_today", 0))
-        sig = evaluate_unified_signal(ind_tf, symbol=symbol, sl_hits_today=sl_hits)
+        sig = evaluate_unified_signal(ind_tf, symbol=symbol, sl_hits_today=sl_hits) or {}
 
+        action = sig.get("action", "NO_TRADE")
+        reason = sig.get("reason", "NO_TRIGGER")
         sent = False
-        action = sig.get("action")
-        if action in ("BUY", "SELL") and state.get("status") == "ACTIVE":
+
+        signal_key = f"{today}:{action}:{sig.get('entry')}:{sig.get('sl')}"
+        duplicate_guard = action in ("BUY", "SELL") and state.get("last_signal_key") == signal_key
+
+        if action in ("BUY", "SELL") and state.get("status") == "ACTIVE" and not duplicate_guard:
             ai_meta = validate_signal_ai(sig, {"price": last_price, "sl_hits_today": sl_hits})
             msg = format_signal_card(sig, ai_meta)
             sent = send_telegram_message(msg)
@@ -159,24 +175,34 @@ def run_cycle() -> dict:
                 "sl": sig["sl"],
                 "tp1": sig["tp1"],
                 "tp2": sig["tp2"],
+                "tp1_hit": False,
                 "opened_at": now.isoformat(),
                 "status": "OPEN",
             }
             state["open_trades"].append(trade_record)
             state["signals_today"] = int(state.get("signals_today", 0)) + 1
+            state["last_signal_key"] = signal_key
+        elif duplicate_guard:
+            reason = "DUPLICATE_SIGNAL_GUARD"
 
         state["last_run_utc"] = now.isoformat()
         save_state(state)
 
         print(
-            f"[runner] id={run_id} symbol={symbol} price={last_price:.2f} "
-            f"action={action} sent={sent} sl={state.get('sl_hits_today', 0)} status={state.get('status', 'ACTIVE')}"
+            f"[runner] id={run_id} symbol={symbol} src={src} price={last_price:.2f} "
+            f"action={action} reason={reason} sent={sent} "
+            f"sl={state.get('sl_hits_today', 0)} open={len(state.get('open_trades', []))} "
+            f"status={state.get('status', 'ACTIVE')}"
         )
 
         return {
             "ok": True,
             "run_id": run_id,
+            "src": src,
             "action": action,
+            "reason": reason,
             "sent": sent,
             "sl_hits": state.get("sl_hits_today", 0),
+            "open_trades": len(state.get("open_trades", [])),
             "status": state.get("status", "ACTIVE"),
+        }
