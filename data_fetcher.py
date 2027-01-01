@@ -8,6 +8,9 @@ KRAKEN_BASE = "https://api.kraken.com/0/public/OHLC"
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-ai-signal-bot/1.0)"}
 
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
 INTERVAL_MAP_BYBIT = {
     "1m": "1",
     "3m": "3",
@@ -18,6 +21,7 @@ INTERVAL_MAP_BYBIT = {
 
 INTERVAL_MAP_KRAKEN = {
     "1m": 1,
+    "3m": 5,  # fallback mapping if Binance & Bybit both fail
     "5m": 5,
     "15m": 15,
     "1h": 60,
@@ -26,7 +30,7 @@ INTERVAL_MAP_KRAKEN = {
 
 def fetch_klines_binance(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     params = {"symbol": symbol.upper(), "interval": interval, "limit": limit}
-    resp = requests.get(BINANCE_BASE, params=params, headers=HEADERS, timeout=10)
+    resp = SESSION.get(BINANCE_BASE, params=params, timeout=10)
     resp.raise_for_status()
     raw = resp.json()
     if not isinstance(raw, list) or not raw:
@@ -49,7 +53,7 @@ def fetch_klines_binance(symbol: str = "BTCUSDT", interval: str = "5m", limit: i
 def fetch_klines_bybit(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     bybit_interval = INTERVAL_MAP_BYBIT.get(interval, "5")
     params = {"category": "spot", "symbol": symbol.upper(), "interval": bybit_interval, "limit": limit}
-    resp = requests.get(BYBIT_BASE, params=params, headers=HEADERS, timeout=10)
+    resp = SESSION.get(BYBIT_BASE, params=params, timeout=10)
     resp.raise_for_status()
     payload = resp.json()
 
@@ -68,10 +72,9 @@ def fetch_klines_bybit(symbol: str = "BTCUSDT", interval: str = "5m", limit: int
 def fetch_klines_kraken(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     kraken_interval = INTERVAL_MAP_KRAKEN.get(interval, 5)
     pair = "XBTUSD" if symbol.upper().startswith("BTC") else symbol.upper()
-    resp = requests.get(
+    resp = SESSION.get(
         KRAKEN_BASE,
         params={"pair": pair, "interval": kraken_interval},
-        headers=HEADERS,
         timeout=10,
     )
     resp.raise_for_status()
@@ -92,21 +95,27 @@ def fetch_klines_kraken(symbol: str = "BTCUSDT", interval: str = "5m", limit: in
 
 def fetch_klines(symbol: str = "BTCUSDT", interval: str = "5m", limit: int = 200) -> pd.DataFrame:
     errors = []
-    for fn in (fetch_klines_binance, fetch_klines_bybit):
+    sources = (
+        ("binance", fetch_klines_binance),
+        ("bybit", fetch_klines_bybit),
+    )
+    for source_name, fn in sources:
         try:
             df = fn(symbol, interval, limit)
             if df is not None and not df.empty:
+                df.attrs["source"] = source_name
                 return df
         except Exception as exc:
-            errors.append(f"{fn.__name__}: {exc}")
+            errors.append(f"{source_name}: {exc}")
 
     if interval in INTERVAL_MAP_KRAKEN:
         try:
             df = fetch_klines_kraken(symbol, interval, limit)
             if df is not None and not df.empty:
+                df.attrs["source"] = "kraken_5m_fallback" if interval == "3m" else "kraken"
                 return df
         except Exception as exc:
-            errors.append(f"fetch_klines_kraken: {exc}")
+            errors.append(f"kraken: {exc}")
 
     raise RuntimeError(f"All kline sources failed for {symbol} {interval}: " + " | ".join(errors))
 
