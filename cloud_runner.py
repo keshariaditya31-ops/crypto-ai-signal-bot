@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import time
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from ai_validator import validate_signal
+from ai_validator import validate_signal_ai
 from data_fetcher import fetch_all_timeframes
 from strategy_engine import MAX_SL_PER_WINDOW, evaluate_unified_signal
 from telegram_notifier import (
@@ -215,6 +216,26 @@ def _pdh_pdl_pdc(df_15m: Any, fallback_price: float) -> Tuple[float, float, floa
     )
 
 
+def _call_ai_validator(sig: Dict[str, Any], price: float, ind_tf: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        params = inspect.signature(validate_signal_ai).parameters
+        req_count = sum(
+            1
+            for p in params.values()
+            if p.default is inspect.Parameter.empty
+            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if req_count <= 1:
+            res = validate_signal_ai(sig)
+        elif req_count == 2:
+            res = validate_signal_ai(sig, price)
+        else:
+            res = validate_signal_ai(sig, price, ind_tf)
+        return res if isinstance(res, dict) else {"confidence": "NA", "note": str(res)}
+    except Exception as exc:
+        return {"confidence": "NA", "note": f"ai fallback: {exc}"}
+
+
 def run_cycle() -> Dict[str, Any]:
     run_id = uuid.uuid4().hex[:8]
     now_ist = _now_ist()
@@ -306,7 +327,7 @@ def run_cycle() -> Dict[str, Any]:
             action = "NO_TRADE"
             reason = "DUPLICATE_SIGNAL_GUARD"
         else:
-            ai_meta = validate_signal(sig)
+            ai_meta = _call_ai_validator(sig, price, ind_tf)
             sent = send_telegram_message(format_signal_card(sig, ai_meta))
             if sent:
                 state["last_signal_key"] = sig_key
