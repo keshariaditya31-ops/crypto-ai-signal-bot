@@ -14,6 +14,9 @@ STATE_DIR = Path("state")
 STATE_FILE = STATE_DIR / "bot_state.json"
 _LOCK = threading.Lock()
 
+MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "1"))
+SIGNAL_COOLDOWN_SEC = int(os.getenv("SIGNAL_COOLDOWN_MIN", "15")) * 60
+
 
 def _utc_day() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -27,6 +30,7 @@ def _default_state() -> dict:
         "sl_hits_today": 0,
         "open_trades": [],
         "closed_trades": [],
+        "last_signal_ts": 0.0,
         "last_summary_day": "",
         "last_run_utc": "",
         "status": "ACTIVE",
@@ -64,6 +68,7 @@ def _reset_day_if_needed(state: dict, today: str) -> None:
         state["tp_hits_today"] = 0
         state["sl_hits_today"] = 0
         state["closed_trades"] = []
+        state["open_trades"] = []
         state["status"] = "ACTIVE"
 
 
@@ -79,12 +84,18 @@ def _settle_open_trades(state: dict, price: float) -> None:
         if side == "BUY":
             if price <= sl:
                 outcome = "SL"
-            elif price >= tp2 or (not trade.get("tp1_hit") and price >= tp1):
+            elif price >= tp2:
+                outcome = "TP"
+            elif price >= tp1:
+                trade["tp1_hit"] = True
                 outcome = "TP"
         elif side == "SELL":
             if price >= sl:
                 outcome = "SL"
-            elif price <= tp2 or (not trade.get("tp1_hit") and price <= tp1):
+            elif price <= tp2:
+                outcome = "TP"
+            elif price <= tp1:
+                trade["tp1_hit"] = True
                 outcome = "TP"
 
         if outcome == "SL":
@@ -109,6 +120,7 @@ def run_cycle() -> dict:
     run_id = str(uuid.uuid4())[:8]
     with _LOCK:
         now = datetime.now(timezone.utc)
+        now_ts = now.timestamp()
         today = now.strftime("%Y-%m-%d")
         summary_hour = int(os.getenv("UTC_SUMMARY_HOUR", "0"))
         symbol = os.getenv("SYMBOL", "BTCUSDT").upper()
@@ -131,6 +143,9 @@ def run_cycle() -> dict:
             state["last_summary_day"] = today
 
         raw_tf = fetch_multi_tf(symbol=symbol, timeframes=tfs, limit=150)
+        sources_str = ",".join(
+            f"{tf}:{df.attrs.get('source', 'unknown')}" for tf, df in raw_tf.items()
+        )
         ind_tf = {tf: add_indicators(df) for tf, df in raw_tf.items()}
 
         df_3m = ind_tf.get("3m")
@@ -145,36 +160,50 @@ def run_cycle() -> dict:
 
         sent = False
         action = sig.get("action")
-        if action in ("BUY", "SELL") and state.get("status") == "ACTIVE":
-            ai_meta = validate_signal_ai(sig, {"price": last_price, "sl_hits_today": sl_hits})
-            msg = format_signal_card(sig, ai_meta)
-            sent = send_telegram_message(msg)
+        reason = sig.get("reason", "")
 
-            trade_record = {
-                "trade_id": str(uuid.uuid4())[:8],
-                "side": action,
-                "entry": sig["entry"],
-                "sl": sig["sl"],
-                "tp1": sig["tp1"],
-                "tp2": sig["tp2"],
-                "opened_at": now.isoformat(),
-                "status": "OPEN",
-            }
-            state["open_trades"].append(trade_record)
-            state["signals_today"] = int(state.get("signals_today", 0)) + 1
+        in_cooldown = (now_ts - float(state.get("last_signal_ts", 0.0))) < SIGNAL_COOLDOWN_SEC
+        at_open_cap = len(state.get("open_trades", [])) >= MAX_OPEN_TRADES
+
+        if action in ("BUY", "SELL") and state.get("status") == "ACTIVE":
+            if at_open_cap:
+                reason = "OPEN_TRADE_CAP"
+            elif in_cooldown:
+                reason = "COOLDOWN_ACTIVE"
+            else:
+                ai_meta = validate_signal_ai(sig, {"price": last_price, "sl_hits_today": sl_hits})
+                msg = format_signal_card(sig, ai_meta)
+                sent = send_telegram_message(msg)
+
+                trade_record = {
+                    "trade_id": str(uuid.uuid4())[:8],
+                    "side": action,
+                    "entry": sig["entry"],
+                    "sl": sig["sl"],
+                    "tp1": sig["tp1"],
+                    "tp2": sig["tp2"],
+                    "tp1_hit": False,
+                    "opened_at": now.isoformat(),
+                    "status": "OPEN",
+                }
+                state["open_trades"].append(trade_record)
+                state["signals_today"] = int(state.get("signals_today", 0)) + 1
+                state["last_signal_ts"] = now_ts
 
         state["last_run_utc"] = now.isoformat()
         save_state(state)
 
         print(
-            f"[runner] id={run_id} symbol={symbol} price={last_price:.2f} "
-            f"action={action} sent={sent} sl={state.get('sl_hits_today', 0)} status={state.get('status', 'ACTIVE')}"
+            f"[runner] id={run_id} symbol={symbol} price={last_price:.2f} src={sources_str} "
+            f"action={action} reason={reason} sent={sent} sl={state.get('sl_hits_today', 0)} "
+            f"open={len(state.get('open_trades', []))} status={state.get('status', 'ACTIVE')}"
         )
 
         return {
             "ok": True,
             "run_id": run_id,
             "action": action,
+            "reason": reason,
             "sent": sent,
             "sl_hits": state.get("sl_hits_today", 0),
             "status": state.get("status", "ACTIVE"),
