@@ -356,4 +356,6 @@ def run_cycle() -> Dict[str, Any]:
         if time.time() < cd_until:
             action = "NO_TRADE"
             reason = "SAME_DIR_15M_COOLDOWN"
-        elif state.get("last_signal_key") == sig_key
+        elif state.get("last_signal_key") == sig_key:
+            action = "NO_TRADE"
+            reason = "DUPLICATE_SIGNAL_GUARD"
