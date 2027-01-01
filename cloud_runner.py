@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import data_fetcher
 from ai_validator import validate_signal_ai
-from data_fetcher import fetch_all_timeframes
 from strategy_engine import MAX_SL_PER_WINDOW, evaluate_unified_signal
 from telegram_notifier import (
     format_daily_12pm_report,
@@ -89,6 +89,38 @@ def _save_state(state: Dict[str, Any]) -> None:
             json.dump(state, f, indent=2)
     except Exception as exc:
         print(f"[state] save error: {exc}")
+
+
+def _fetch_timeframes_compat(symbol: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    candidates = (
+        "fetch_all_timeframes",
+        "fetch_multi_timeframe_data",
+        "get_all_timeframes",
+        "fetch_candles_multi_tf",
+        "fetch_market_data",
+    )
+    for fn_name in candidates:
+        fn = getattr(data_fetcher, fn_name, None)
+        if not callable(fn):
+            continue
+        params = inspect.signature(fn).parameters
+        req_count = sum(
+            1
+            for p in params.values()
+            if p.default is inspect.Parameter.empty
+            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        res = fn() if req_count == 0 else fn(symbol)
+        if isinstance(res, tuple) and len(res) == 2:
+            data_map, src_map = res
+            if isinstance(data_map, dict):
+                sources = src_map if isinstance(src_map, dict) else {k: "fetcher" for k in data_map}
+                return data_map, sources
+        if isinstance(res, dict):
+            return res, {k: "fetcher" for k in res}
+
+    available = [name for name in dir(data_fetcher) if not name.startswith("_")]
+    raise ImportError(f"No compatible fetcher in data_fetcher. Available: {available}")
 
 
 def _fetch_news_shield() -> Dict[str, Any]:
@@ -245,7 +277,7 @@ def run_cycle() -> Dict[str, Any]:
     _reset_windows_if_needed(state, now_ist)
 
     try:
-        ind_tf, sources = fetch_all_timeframes(SYMBOL)
+        ind_tf, sources = _fetch_timeframes_compat(SYMBOL)
         df_3m = ind_tf.get("3m")
         df_15m = ind_tf.get("15m")
         price = float(df_3m.iloc[-1]["close"])
