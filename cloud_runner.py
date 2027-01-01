@@ -1,7 +1,6 @@
-﻿import json
+import json
 import os
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -127,12 +126,17 @@ def run_cycle() -> dict:
                 "open_trades": len(state.get("open_trades", [])),
                 "status": state.get("status", "ACTIVE"),
             }
-            send_telegram_message(format_daily_summary(today, stats))
+            summary_sent = send_telegram_message(format_daily_summary(today, stats))
+            print(f"[runner] summary_sent={summary_sent} day={today}")
             state["last_summary_day"] = today
 
         raw_tf = fetch_multi_tf(symbol=symbol, timeframes=tfs, limit=150)
         ind_tf = {tf: add_indicators(df) for tf, df in raw_tf.items()}
-        last_price = float(ind_tf["3m"].iloc[-1]["close"])
+
+        df_3m = ind_tf.get("3m")
+        if df_3m is None or df_3m.empty:
+            df_3m = next(iter(ind_tf.values()))
+        last_price = float(df_3m.iloc[-1]["close"])
 
         _settle_open_trades(state, last_price)
 
@@ -140,14 +144,15 @@ def run_cycle() -> dict:
         sig = evaluate_unified_signal(ind_tf, symbol=symbol, sl_hits_today=sl_hits)
 
         sent = False
-        if sig.get("action") in ("BUY", "SELL") and state.get("status") == "ACTIVE":
+        action = sig.get("action")
+        if action in ("BUY", "SELL") and state.get("status") == "ACTIVE":
             ai_meta = validate_signal_ai(sig, {"price": last_price, "sl_hits_today": sl_hits})
             msg = format_signal_card(sig, ai_meta)
             sent = send_telegram_message(msg)
 
             trade_record = {
                 "trade_id": str(uuid.uuid4())[:8],
-                "side": sig["action"],
+                "side": action,
                 "entry": sig["entry"],
                 "sl": sig["sl"],
                 "tp1": sig["tp1"],
@@ -161,10 +166,15 @@ def run_cycle() -> dict:
         state["last_run_utc"] = now.isoformat()
         save_state(state)
 
+        print(
+            f"[runner] id={run_id} symbol={symbol} price={last_price:.2f} "
+            f"action={action} sent={sent} sl={state.get('sl_hits_today', 0)} status={state.get('status', 'ACTIVE')}"
+        )
+
         return {
             "ok": True,
             "run_id": run_id,
-            "action": sig.get("action"),
+            "action": action,
             "sent": sent,
             "sl_hits": state.get("sl_hits_today", 0),
             "status": state.get("status", "ACTIVE"),
