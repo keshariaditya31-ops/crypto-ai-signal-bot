@@ -180,4 +180,3 @@ def run_cycle() -> dict:
             "sent": sent,
             "sl_hits": state.get("sl_hits_today", 0),
             "status": state.get("status", "ACTIVE"),
-        }
