@@ -15,7 +15,6 @@ from ai_validator import validate_signal_ai
 from strategy_engine import MAX_SL_PER_WINDOW, evaluate_unified_signal
 from telegram_notifier import (
     format_daily_12pm_report,
-    format_evening_pulse,
     format_glitch_alert,
     format_health_update,
     format_signal_card,
@@ -65,9 +64,9 @@ def _default_state() -> Dict[str, Any]:
         "pts_lost": 0.0,
         "last_signal_key": "",
         "cooldown_until": {"BUY": 0.0, "SELL": 0.0},
-        "last_12pm_report_day": "",
         "last_3pm_health_day": "",
-        "last_6pm_pulse_day": "",
+        "last_4pm_open_day": "",
+        "last_11pm_summary_day": "",
         "glitch_strikes": 0,
         "glitch_cooldown_until": 0.0,
         "glitch_active": False,
@@ -150,6 +149,36 @@ def _fetch_news_shield() -> Dict[str, Any]:
         return {"status": "NEUTRAL", "summary": "No High-Impact Macro Blackouts Today"}
     except Exception:
         return {"status": "NEUTRAL", "summary": "No High-Impact Macro Blackouts Today"}
+
+
+def _format_4pm_session_live(
+    day_str: str,
+    now_ist: datetime,
+    price: float,
+    pdh: float,
+    pdl: float,
+    pdc: float,
+    news_meta: Dict[str, Any],
+) -> str:
+    shield_status = news_meta.get("status", "NEUTRAL")
+    shield_summary = news_meta.get("summary", "No High-Impact Macro Blackouts Today")
+    if shield_status == "THREAT":
+        shield_icon = "⚠️"
+    elif shield_status == "OPPORTUNITY":
+        shield_icon = "🚀"
+    else:
+        shield_icon = "✅"
+
+    return (
+        f"🔥 GOOD EVENING ADI — V7.7 + 🔱 TRIDENT S&R V1.0 LIVE!\n"
+        f"📅 Date: {day_str} | ⏰ {now_ist.strftime('%I:%M %p')} IST\n"
+        f"📡 Mode: Active Session (Live entries 16:00–23:30 IST)\n"
+        f"📊 {SYMBOL} Spot: {price:.2f}\n"
+        f"🔺 PDH: {pdh:.2f} | 🔻 PDL: {pdl:.2f} | 📌 PDC: {pdc:.2f}\n"
+        f"⚙️ Engine: V7.7 (PDH/PDL + ORB Sweep) + 🔱 Trident S&R V1.0 (5m/15m Multi-TF)\n"
+        f"🛡️ Today's Macro Shield:\n"
+        f"  {shield_icon} {shield_summary}"
+    )
 
 
 def _handle_glitch(state: Dict[str, Any], error_msg: str) -> None:
@@ -308,22 +337,7 @@ def run_cycle() -> Dict[str, Any]:
     _settle_open_trades(state, price, now_ist)
     news_meta = _fetch_news_shield()
 
-    # Scheduled daily messages (IST)
-    if now_ist.hour == 12 and state.get("last_12pm_report_day") != day_str:
-        send_telegram_message(
-            format_daily_12pm_report(
-                day_str,
-                state.get("closed_trades", []),
-                float(state.get("pts_gained", 0.0)),
-                float(state.get("pts_lost", 0.0)),
-                len(state.get("open_trades", [])),
-            )
-        )
-        state["last_12pm_report_day"] = day_str
-        state["closed_trades"] = []
-        state["pts_gained"] = 0.0
-        state["pts_lost"] = 0.0
-
+    # 3:00 PM IST Health Check
     if now_ist.hour == 15 and state.get("last_3pm_health_day") != day_str:
         send_telegram_message(
             format_health_update(
@@ -337,21 +351,29 @@ def run_cycle() -> Dict[str, Any]:
         )
         state["last_3pm_health_day"] = day_str
 
-    if now_ist.hour == 18 and state.get("last_6pm_pulse_day") != day_str:
+    # 4:00 PM IST Session Open / Live Message
+    if now_ist.hour == 16 and state.get("last_4pm_open_day") != day_str:
         pdh, pdl, pdc = _pdh_pdl_pdc(df_15m, price)
         send_telegram_message(
-            format_evening_pulse(
+            _format_4pm_session_live(day_str, now_ist, price, pdh, pdl, pdc, news_meta)
+        )
+        state["last_4pm_open_day"] = day_str
+
+    # 11:00 PM IST Market & Trade Summary
+    if now_ist.hour == 23 and state.get("last_11pm_summary_day") != day_str:
+        send_telegram_message(
+            format_daily_12pm_report(
                 day_str,
-                price,
-                pdh,
-                pdl,
-                pdc,
-                win_label,
-                int(state.get("window_sl_hits", 0)),
-                news_meta,
+                state.get("closed_trades", []),
+                float(state.get("pts_gained", 0.0)),
+                float(state.get("pts_lost", 0.0)),
+                len(state.get("open_trades", [])),
             )
         )
-        state["last_6pm_pulse_day"] = day_str
+        state["last_11pm_summary_day"] = day_str
+        state["closed_trades"] = []
+        state["pts_gained"] = 0.0
+        state["pts_lost"] = 0.0
 
     sig = evaluate_unified_signal(
         ind_tf,
