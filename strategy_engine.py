@@ -1,43 +1,7 @@
-import os
 from typing import Any, Dict
 
-RISK_PER_TRADE_PCT = min(2.0, max(1.0, float(os.getenv("RISK_PER_TRADE_PCT", "1.5"))))
-MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "4.0"))
-ACCOUNT_CAPITAL_USD = float(os.getenv("ACCOUNT_CAPITAL_USD", "1000.0"))
-MAX_SL_PER_WINDOW = int(os.getenv("MAX_SL_PER_WINDOW", "2"))
-
-
-def _calc_score(
-    side: str,
-    last_15: Any,
-    last_5: Any,
-    last_3: Any,
-    rsi_3: float,
-    news_status: str,
-) -> float:
-    score = 50.0
-    if side == "BUY":
-        if float(last_15["ema_9"]) > float(last_15["ema_21"]):
-            score += 12.0
-        if float(last_5["ema_9"]) > float(last_5["ema_21"]):
-            score += 10.0
-        if float(last_3["ema_9"]) > float(last_3["ema_21"]):
-            score += 8.0
-        if 52.0 <= rsi_3 <= 66.0:
-            score += 8.0
-    else:
-        if float(last_15["ema_9"]) < float(last_15["ema_21"]):
-            score += 12.0
-        if float(last_5["ema_9"]) < float(last_5["ema_21"]):
-            score += 10.0
-        if float(last_3["ema_9"]) < float(last_3["ema_21"]):
-            score += 8.0
-        if 34.0 <= rsi_3 <= 48.0:
-            score += 8.0
-
-    if news_status == "OPPORTUNITY":
-        score += 7.0
-    return round(min(99.0, max(0.0, score)), 1)
+MAX_SL_PER_WINDOW = 2
+MAX_DAILY_LOSS_PCT = 3.0
 
 
 def evaluate_unified_signal(
@@ -47,106 +11,103 @@ def evaluate_unified_signal(
     daily_loss_pct: float = 0.0,
     news_meta: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """V7.7 Regime Gatekeeper + Trident Multi-TF + News Shield + 1-2% Risk."""
-    news = news_meta or {"status": "NEUTRAL", "summary": "No high-impact blackout"}
-
+    # 1. Risk / Macro Gates
     if window_sl_hits >= MAX_SL_PER_WINDOW:
         return {"action": "NO_TRADE", "reason": "WINDOW_SL_CAP_REACHED"}
-    if daily_loss_pct >= MAX_DAILY_LOSS_PCT:
-        return {"action": "NO_TRADE", "reason": "DAILY_LOSS_PCT_CAP_REACHED"}
-    if news.get("status") == "THREAT":
-        return {"action": "NO_TRADE", "reason": "NEWS_THREAT_BLACKOUT"}
 
-    df_3m = ind_tf.get("3m")
+    if daily_loss_pct >= MAX_DAILY_LOSS_PCT:
+        return {"action": "NO_TRADE", "reason": "DAILY_LOSS_CAP_REACHED"}
+
+    if news_meta and news_meta.get("status") == "THREAT":
+        return {"action": "NO_TRADE", "reason": f"MACRO_THREAT: {news_meta.get('summary', '')}"}
+
     df_5m = ind_tf.get("5m")
     df_15m = ind_tf.get("15m")
 
-    if df_15m is None or df_15m.empty or len(df_15m) < 20:
-        return {"action": "NO_TRADE", "reason": "INSUFFICIENT_15M_DATA"}
-    if df_5m is None or df_5m.empty or len(df_5m) < 20:
-        return {"action": "NO_TRADE", "reason": "INSUFFICIENT_5M_DATA"}
-    if df_3m is None or df_3m.empty or len(df_3m) < 20:
-        df_3m = df_5m
+    if df_5m is None or df_15m is None or len(df_5m) < 50 or len(df_15m) < 50:
+        return {"action": "NO_TRADE", "reason": "INSUFFICIENT_CANDLE_DATA"}
 
-    last_15 = df_15m.iloc[-1]
     last_5 = df_5m.iloc[-1]
-    last_3 = df_3m.iloc[-1]
-    prev_3 = df_3m.iloc[-2]
+    prev_5 = df_5m.iloc[-2]
+    last_15 = df_15m.iloc[-1]
 
-    price = float(last_3["close"])
-    atr = float(last_5.get("atr_14", 0.0) or 0.0)
-    if atr <= 0:
-        atr = price * 0.002
+    price = float(last_5["close"])
+    open_5 = float(last_5["open"])
+    high_5 = float(last_5["high"])
+    low_5 = float(last_5["low"])
+    atr_5 = float(last_5["atr_14"])
+    vol_5 = float(last_5["volume"])
+    vol_ma20 = float(last_5["vol_ma20"])
+    rsi_5 = float(last_5["rsi_14"])
 
-    bull_regime = (
-        float(last_15["ema_9"]) > float(last_15["ema_21"])
-        and float(last_15["close"]) >= float(last_15["ema_21"])
-    )
-    bear_regime = (
-        float(last_15["ema_9"]) < float(last_15["ema_21"])
-        and float(last_15["close"]) <= float(last_15["ema_21"])
-    )
+    if atr_5 <= 0 or (atr_5 / price) < 0.0007:
+        return {"action": "NO_TRADE", "reason": "LOW_VOLATILITY_CHOP"}
 
-    if not bull_regime and not bear_regime:
-        return {"action": "NO_TRADE", "reason": "V77_CHOP_REGIME"}
+    if vol_ma20 > 0 and vol_5 < (1.10 * vol_ma20):
+        return {"action": "NO_TRADE", "reason": "LOW_VOLUME_FILTER"}
 
-    rsi_3 = float(last_3.get("rsi_14", 50.0))
-    bull_trigger = (
-        bull_regime
-        and float(last_5["ema_9"]) >= float(last_5["ema_21"])
-        and float(last_3["ema_9"]) > float(last_3["ema_21"])
-        and float(prev_3["close"]) <= float(last_3["close"])
-        and 50.0 <= rsi_3 <= 70.0
-    )
-    bear_trigger = (
-        bear_regime
-        and float(last_5["ema_9"]) <= float(last_5["ema_21"])
-        and float(last_3["ema_9"]) < float(last_3["ema_21"])
-        and float(prev_3["close"]) >= float(last_3["close"])
-        and 30.0 <= rsi_3 <= 50.0
-    )
+    # 2. Higher Timeframe (15m) Trend Filter
+    ema9_15 = float(last_15["ema_9"])
+    ema21_15 = float(last_15["ema_21"])
+    ema50_15 = float(last_15["ema_50"])
+    close_15 = float(last_15["close"])
 
-    if not bull_trigger and not bear_trigger:
-        return {"action": "NO_TRADE", "reason": "NO_TRIDENT_ALIGNMENT"}
+    htf_bull = (ema9_15 > ema21_15) and (close_15 > ema50_15)
+    htf_bear = (ema9_15 < ema21_15) and (close_15 < ema50_15)
 
-    side = "BUY" if bull_trigger else "SELL"
-    risk_dist = max(1.2 * atr, price * 0.0015)
-    risk_usd = round(ACCOUNT_CAPITAL_USD * (RISK_PER_TRADE_PCT / 100.0), 2)
-    qty_btc = round(risk_usd / risk_dist, 5)
-    score = _calc_score(side, last_15, last_5, last_3, rsi_3, news.get("status", "NEUTRAL"))
-    grade = "HC" if score >= 70.0 else "STD"
+    # 3. 5m EMA Pullback + Rejection Candle Confirmation
+    ema9_5 = float(last_5["ema_9"])
+    ema21_5 = float(last_5["ema_21"])
+    body_5 = abs(price - open_5)
+    candle_range = max(high_5 - low_5, 1e-6)
+    strong_body = (body_5 / candle_range) >= 0.45
 
-    entry = round(price, 2)
-    if side == "BUY":
-        sl = round(price - risk_dist, 2)
-        tp1 = round(price + (2.0 * risk_dist), 2)  # 1:2
-        tp2 = round(price + (3.0 * risk_dist), 2)  # 1:3
-        tp3 = round(price + (4.0 * risk_dist), 2)  # 1:4
-        reason = "V77_BULL_TRIDENT_TRIGGER"
-    else:
-        sl = round(price + risk_dist, 2)
-        tp1 = round(price - (2.0 * risk_dist), 2)  # 1:2
-        tp2 = round(price - (3.0 * risk_dist), 2)  # 1:3
-        tp3 = round(price - (4.0 * risk_dist), 2)  # 1:4
-        reason = "V77_BEAR_TRIDENT_TRIGGER"
+    # Recent swing levels for cleaner SL
+    recent_low = float(df_5m["low"].iloc[-6:].min())
+    recent_high = float(df_5m["high"].iloc[-6:].max())
 
-    return {
-        "action": side,
-        "reason": reason,
-        "symbol": symbol,
-        "entry": entry,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "risk_dist": round(risk_dist, 2),
-        "risk_pct": RISK_PER_TRADE_PCT,
-        "risk_usd": risk_usd,
-        "qty_btc": qty_btc,
-        "score": score,
-        "grade": grade,
-        "news_status": news.get("status", "NEUTRAL"),
-        "news_summary": news.get("summary", "No high-impact blackout"),
-        "rsi_3m": round(rsi_3, 2),
-        "atr_5m": round(atr, 2),
-    }
+    # --- BUY SETUP ---
+    pullback_buy = (low_5 <= ema21_5 * 1.0015) or (float(prev_5["low"]) <= float(prev_5["ema_21"]) * 1.0015)
+    if htf_bull and pullback_buy and (price > open_5) and (price > ema9_5) and strong_body and (48.0 <= rsi_5 <= 68.0):
+        risk = max(price - recent_low, 1.3 * atr_5)
+        risk = min(risk, 2.2 * atr_5)  # cap overly wide SL
+        sl = round(price - risk, 2)
+        tp1 = round(price + (1.2 * risk), 2)
+        tp2 = round(price + (2.0 * risk), 2)
+        tp3 = round(price + (3.2 * risk), 2)
+        return {
+            "action": "BUY",
+            "symbol": symbol,
+            "setup": "HTF_TREND_PULLBACK_LONG",
+            "entry": round(price, 2),
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "risk_pct": 1.5,
+            "reason": f"15m Bull + 5m EMA21 Pullback | RSI {rsi_5:.1f}",
+        }
+
+    # --- SELL SETUP ---
+    pullback_sell = (high_5 >= ema21_5 * 0.9985) or (float(prev_5["high"]) >= float(prev_5["ema_21"]) * 0.9985)
+    if htf_bear and pullback_sell and (price < open_5) and (price < ema9_5) and strong_body and (32.0 <= rsi_5 <= 52.0):
+        risk = max(recent_high - price, 1.3 * atr_5)
+        risk = min(risk, 2.2 * atr_5)  # cap overly wide SL
+        sl = round(price + risk, 2)
+        tp1 = round(price - (1.2 * risk), 2)
+        tp2 = round(price - (2.0 * risk), 2)
+        tp3 = round(price - (3.2 * risk), 2)
+        return {
+            "action": "SELL",
+            "symbol": symbol,
+            "setup": "HTF_TREND_PULLBACK_SHORT",
+            "entry": round(price, 2),
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "risk_pct": 1.5,
+            "reason": f"15m Bear + 5m EMA21 Pullback | RSI {rsi_5:.1f}",
+        }
+
+    return {"action": "NO_TRADE", "reason": "NO_CLEAN_PULLBACK_SETUP"}
